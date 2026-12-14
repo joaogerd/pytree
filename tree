@@ -1,0 +1,403 @@
+#!/usr/bin/env python3
+"""Read-only directory tree viewer for Python 3.8+."""
+import argparse
+import fnmatch
+import json
+import os
+import re
+import stat
+import sys
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Optional
+
+__version__ = '0.3.0'
+
+
+@dataclass
+class Node:
+    path: Path
+    kind: str
+    children: list = field(default_factory=list)
+    size: Optional[int] = None
+    date: Optional[str] = None
+    permissions: Optional[str] = None
+    target: Optional[str] = None
+    target_is_dir: bool = False
+    matched: bool = True
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(
+        prog='tree', description='Visualizador hierárquico de arquivos e diretórios.',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog='''Exemplos:
+  tree -d -L 2                    Diretórios até dois níveis
+  tree -H -D -p --summary          Tamanhos, datas, permissões e resumo
+  tree -P '*.nc*' -H --summary      Arquivos NetCDF e seus diretórios pais
+  tree -I '*.log' -I build         Exclusões repetidas
+  tree -a --gitignore              Ocultos, respeitando .gitignore
+  tree -f --no-icons --no-color    Caminhos absolutos em texto simples
+  tree --json -H --summary > tree.json
+  tree --markdown -L 3 > structure.md
+
+Regras:
+  -H implica -s. Tamanhos são aparentes (bytes), não espaço em disco.
+  -P e -I aceitam padrões glob de nomes; padrões repetidos usam OU.
+  -P preserva diretórios ancestrais de itens correspondentes.
+  -I e --gitignore prevalecem sobre -P. Diretórios excluídos são podados.
+  Links simbólicos são exibidos, mas nunca percorridos.
+  --summary conta somente os itens exibidos, sem a raiz; soma arquivos regulares.
+  --gitignore usa regras locais e herdadas do repositório, não excludes globais.
+  Não consulta o índice Git: arquivos rastreados também podem ser filtrados.
+  Saída 0: sucesso; 1: erro parcial de leitura; 2: argumento inválido.
+''')
+    parser.add_argument('path', nargs='?', default='.', help='Diretório inicial (padrão: .)')
+    parser.add_argument('-d', '--directories-only', action='store_true', help='Lista somente diretórios e links para diretórios')
+    parser.add_argument('-L', '--depth', type=int, metavar='N', help='Profundidade máxima (raiz = 0)')
+    parser.add_argument('-a', '--all', action='store_true', help='Inclui elementos ocultos')
+    parser.add_argument('-I', '--ignore', action='append', default=[], metavar='PATTERN', help='Exclui padrão glob (repetível)')
+    parser.add_argument('-P', '--pattern', action='append', default=[], metavar='PATTERN', help='Inclui padrão glob (repetível)')
+    parser.add_argument('-s', '--size', action='store_true', help='Exibe tamanho aparente dos arquivos regulares em bytes')
+    parser.add_argument('-H', '--human-readable', action='store_true', help='Exibe tamanho em B, KB, MB, GB, TB (base 1000); implica -s')
+    parser.add_argument('-D', '--date', action='store_true', help='Exibe data de modificação no horário local')
+    parser.add_argument('-p', '--permissions', action='store_true', help='Exibe modo Unix (ex.: -rw-r--r--)')
+    parser.add_argument('-f', '--full-path', action='store_true', help='Exibe caminhos absolutos')
+    parser.add_argument('--gitignore', action='store_true', help='Respeita .gitignore (requer pathspec)')
+    parser.add_argument('--summary', action='store_true', help='Exibe contagem e tamanho dos arquivos apresentados')
+    parser.add_argument('--no-icons', action='store_true', help='Desativa os ícones na saída visual')
+    parser.add_argument('--no-color', action='store_true', help='Desativa as cores na saída visual')
+    formats = parser.add_mutually_exclusive_group()
+    formats.add_argument('--json', action='store_true', help='Exporta árvore em JSON')
+    formats.add_argument('--markdown', action='store_true', help='Exporta árvore em Markdown')
+    parser.add_argument('-v', '--version', action='version', version=f'%(prog)s {__version__}')
+    args = parser.parse_args()
+    if args.depth is not None and args.depth < 0:
+        parser.error('A profundidade deve ser >= 0.')
+    args.size = args.size or args.human_readable
+    if args.gitignore:
+        try:
+            from pathspec import GitIgnoreSpec
+        except ImportError:
+            parser.error('--gitignore requer pathspec: python3 -m pip install "pathspec>=0.12.1"')
+        args.gitignore_spec = GitIgnoreSpec
+    try:
+        args.root = Path(args.path).expanduser().resolve(strict=True)
+        if not args.root.is_dir():
+            parser.error(f'Diretório inválido: {args.root}')
+    except (OSError, RuntimeError) as exc:
+        parser.error(f'Diretório inválido: {exc}')
+    return args
+
+
+def warn(errors, path, exc):
+    errors.append({'path': str(path), 'message': str(exc)})
+
+
+def load_rules(directory, args, errors):
+    if not args.gitignore:
+        return None
+    path = directory / '.gitignore'
+    try:
+        # Git does not follow symlinks for .gitignore.
+        if path.is_symlink():
+            return None
+        with path.open(encoding='utf-8', errors='surrogateescape') as stream:
+            return directory, args.gitignore_spec.from_lines(stream)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        warn(errors, path, exc)
+        return None
+
+
+def inherited_rules(root, args, errors):
+    if not args.gitignore:
+        return []
+    repo = None
+    for candidate in (root, *root.parents):
+        try:
+            if (candidate / '.git').exists():
+                repo = candidate
+                break
+        except OSError as exc:
+            warn(errors, candidate / '.git', exc)
+    if repo is None or repo == root:
+        return []
+    chain = []
+    current = root.parent
+    while True:
+        chain.append(current)
+        if current == repo:
+            break
+        current = current.parent
+    return [rule for p in reversed(chain) for rule in [load_rules(p, args, errors)] if rule is not None]
+
+
+def ignored_by_git(path, is_dir, rules):
+    ignored = False
+    for base, spec in rules:
+        relative = path.relative_to(base).as_posix() + ('/' if is_dir else '')
+        result = spec.check_file(relative)
+        if result.include is not None:
+            ignored = result.include
+    return ignored
+
+
+def glob_matches(name, patterns):
+    return any(fnmatch.fnmatchcase(name, p) for p in patterns)
+
+
+def metadata(node, args, errors, entry=None):
+    if not (args.date or args.permissions or ((args.size or args.summary) and node.kind == 'file')):
+        return
+    try:
+        st = entry.stat(follow_symlinks=False) if entry is not None else node.path.lstat()
+        if (args.size or args.summary) and node.kind == 'file':
+            node.size = st.st_size
+        if args.date:
+            node.date = datetime.fromtimestamp(st.st_mtime).astimezone().isoformat(timespec='seconds')
+        if args.permissions:
+            node.permissions = stat.filemode(st.st_mode)
+    except (OSError, OverflowError, ValueError) as exc:
+        warn(errors, node.path, exc)
+
+
+def scan(args, errors):
+    root = Node(args.root, 'directory')
+    metadata(root, args, errors)
+    stack = [(root, 0, inherited_rules(args.root, args, errors))]
+    visited = []
+    while stack:
+        parent, depth, rules = stack.pop()
+        visited.append(parent)
+        if args.depth is not None and depth >= args.depth:
+            continue
+        rule = load_rules(parent.path, args, errors)
+        if rule is not None:
+            rules = rules + [rule]
+        children_to_scan = []
+        try:
+            with os.scandir(parent.path) as entries:
+                for entry in entries:
+                    name = entry.name
+                    if (not args.all and name.startswith('.')) or glob_matches(name, args.ignore):
+                        continue
+                    if args.gitignore and name == '.git':
+                        continue
+                    path = parent.path / name
+                    try:
+                        is_link = entry.is_symlink()
+                        is_dir = entry.is_dir(follow_symlinks=False)
+                        if rules and ignored_by_git(path, is_dir, rules):
+                            continue
+                        matched = not args.pattern or glob_matches(name, args.pattern)
+                        if not is_dir and not matched:
+                            continue
+                        target_is_dir = False
+                        if args.directories_only and not is_dir:
+                            if not is_link or not entry.is_dir(follow_symlinks=True):
+                                continue
+                            target_is_dir = True
+                        kind = 'symlink' if is_link else 'directory' if is_dir else 'file' if entry.is_file(follow_symlinks=False) else 'special'
+                        node = Node(path, kind, target_is_dir=target_is_dir, matched=matched)
+                        if is_link:
+                            try:
+                                node.target = os.readlink(path)
+                            except OSError as exc:
+                                warn(errors, path, exc)
+                        metadata(node, args, errors, entry)
+                        parent.children.append(node)
+                        if is_dir:
+                            children_to_scan.append((node, depth + 1, rules))
+                    except OSError as exc:
+                        warn(errors, path, exc)
+        except OSError as exc:
+            warn(errors, parent.path, exc)
+        parent.children.sort(key=lambda n: (n.kind != 'directory' and not n.target_is_dir, n.path.name.casefold(), n.path.name))
+        stack.extend(children_to_scan)
+    if args.pattern:
+        # Post-order pruning retains ancestors of matching descendants.
+        for node in reversed(visited):
+            node.children = [c for c in node.children if c.matched or c.children]
+    return root
+
+
+def walk(root):
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        yield node
+        stack.extend(reversed(node.children))
+
+
+def summarize(root, errors):
+    out = {'directories': 0, 'files': 0, 'symlinks': 0, 'special': 0, 'total_bytes': 0, 'unknown_file_sizes': 0, 'errors': len(errors)}
+    keys = {'directory': 'directories', 'file': 'files', 'symlink': 'symlinks', 'special': 'special'}
+    for node in walk(root):
+        if node is root:
+            continue
+        out[keys[node.kind]] += 1
+        if node.kind == 'file':
+            if node.size is None:
+                out['unknown_file_sizes'] += 1
+            else:
+                out['total_bytes'] += node.size
+    return out
+
+
+def human_size(size):
+    value = float(size)
+    for unit in ('B', 'KB', 'MB', 'GB', 'TB', 'PB', 'EB'):
+        if value < 1000 or unit == 'EB':
+            return f'{size} B' if unit == 'B' else f'{value:.2f} {unit}'
+        value /= 1000
+
+
+def display_size(size, args):
+    return '?' if size is None else human_size(size) if args.human_readable else f'{size} B'
+
+
+def safe_text(value):
+    # Preserve literal names but escape terminal-control characters and surrogates.
+    return ''.join(c if c.isprintable() else c.encode('unicode_escape').decode('ascii') for c in str(value))
+
+
+def label(node, args):
+    fields = []
+    if args.permissions:
+        fields.append(node.permissions or '?')
+    if args.date:
+        fields.append(node.date or '?')
+    if args.size:
+        fields.append(display_size(node.size, args) if node.kind == 'file' else '-')
+    icons = {'directory': '📁 ', 'file': '📄 ', 'symlink': '🔗 ', 'special': '⚙ '}
+    name = str(node.path) if args.full_path else node.path.name or str(node.path)
+    text = ('' if args.no_icons else icons[node.kind]) + safe_text(name)
+    if node.kind == 'symlink':
+        text += ' -> ' + safe_text(node.target if node.target is not None else '?')
+    return ('[' + ' | '.join(fields) + '] ' if fields else '') + text
+
+
+def tree_lines(root, args):
+    yield '', label(root, args), root.kind
+    stack = [(c, '', i == len(root.children) - 1) for i, c in reversed(list(enumerate(root.children)))]
+    while stack:
+        node, prefix, last = stack.pop()
+        yield prefix + ('└── ' if last else '├── '), label(node, args), node.kind
+        new_prefix = prefix + ('    ' if last else '│   ')
+        stack.extend((c, new_prefix, i == len(node.children) - 1) for i, c in reversed(list(enumerate(node.children))))
+
+
+def summary_line(summary, args):
+    return (f"{summary['directories']} diretório(s), {summary['files']} arquivo(s), "
+            f"{summary['symlinks']} link(s), {summary['special']} especial(is) | "
+            f"Total: {display_size(summary['total_bytes'], args)} | "
+            f"Tamanhos indisponíveis: {summary['unknown_file_sizes']} | Erros: {summary['errors']}")
+
+
+def node_dict(node, args):
+    item = {'name': node.path.name or str(node.path), 'type': node.kind}
+    if args.full_path:
+        item['path'] = str(node.path)
+    if args.size and node.kind == 'file':
+        item['size_bytes'] = node.size
+        if args.human_readable:
+            item['size_human'] = human_size(node.size) if node.size is not None else None
+    if args.date:
+        item['modified'] = node.date
+    if args.permissions:
+        item['permissions'] = node.permissions
+    if node.kind == 'symlink':
+        item['target'] = node.target
+    if node.kind == 'directory':
+        item['children'] = []
+    return item
+
+
+def render_json(root, args, summary, errors):
+    # Stream nested JSON iteratively to avoid Python's recursion-depth limit.
+    def dump(value):
+        return json.dumps(value, ensure_ascii=True, allow_nan=False)
+    print('{"version": ' + dump(__version__) + ', "root_path": ' + dump(str(root.path)) + ', "tree": ', end='')
+    stack = [(root, False, False)]
+    while stack:
+        node, close, comma = stack.pop()
+        if close:
+            print(']}' + (',' if comma else ''), end='')
+            continue
+        data = node_dict(node, args)
+        if node.kind == 'directory':
+            data.pop('children')
+            print(dump(data)[:-1] + ', "children": [', end='')
+            stack.append((node, True, comma))
+            stack.extend((child, False, i < len(node.children) - 1) for i, child in reversed(list(enumerate(node.children))))
+        else:
+            print(dump(data) + (',' if comma else ''), end='')
+    if summary is not None:
+        data = dict(summary)
+        if args.human_readable:
+            data['total_human'] = human_size(summary['total_bytes'])
+        print(', "summary": ' + dump(data), end='')
+    print(', "errors": ' + dump(errors) + '}')
+
+
+def render(root, args, summary, errors):
+    if args.json:
+        render_json(root, args, summary, errors)
+        return
+    if args.markdown:
+        # Choose a fence longer than any backtick run in a displayed filename.
+        longest = max((len(m.group()) for _, text, _ in tree_lines(root, args) for m in re.finditer(r'`+', text)), default=0)
+        fence = '`' * max(3, longest + 1)
+        print('# Estrutura de diretórios\n\n' + fence + 'text')
+        for prefix, text, _ in tree_lines(root, args):
+            print(prefix + text)
+        print(fence)
+        if summary is not None:
+            print('\n## Resumo\n\n' + summary_line(summary, args))
+        return
+    if args.no_color or not sys.stdout.isatty() or 'NO_COLOR' in os.environ:
+        console = None
+    else:
+        try:
+            from rich.console import Console
+            from rich.text import Text
+            console = Console()
+        except ImportError:
+            console = None
+    styles = {'directory': 'bold blue', 'file': '', 'symlink': 'cyan', 'special': 'yellow'}
+    for prefix, text, kind in tree_lines(root, args):
+        if console is None:
+            print(prefix + text)
+        else:
+            line = Text(prefix, style='dim')
+            line.append(text, style=styles[kind])
+            console.print(line, soft_wrap=True, highlight=False)
+    if summary is not None:
+        print('\n' + summary_line(summary, args))
+
+
+def main():
+    args = parse_args()
+    errors = []
+    root = scan(args, errors)
+    summary = summarize(root, errors) if args.summary else None
+    render(root, args, summary, errors)
+    for error in errors:
+        print('tree: ' + safe_text(error['path']) + ': ' + safe_text(error['message']), file=sys.stderr)
+    return 1 if errors else 0
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except BrokenPipeError:
+        # Avoid noisy tracebacks when piping into head.
+        fd = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(fd, sys.stdout.fileno())
+        os.close(fd)
+        sys.exit(0)
+    except KeyboardInterrupt:
+        sys.exit(130)
