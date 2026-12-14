@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Read-only directory tree viewer for Python 3.8+."""
+"""Display filtered filesystem trees as text, Markdown or JSON.
+
+The command-line program scans directories without following symbolic links,
+optionally reads Git ignore rules, and collects file metadata on demand.
+"""
 import argparse
 import fnmatch
 import json
@@ -17,6 +21,12 @@ __version__ = '0.3.0'
 
 @dataclass
 class Node:
+    """Represent a filesystem entry and its collected metadata.
+    
+    Notes
+    -----
+    Entry sizes reflect apparent bytes; symbolic links are never traversed.
+    """
     path: Path
     kind: str
     children: list = field(default_factory=list)
@@ -29,6 +39,17 @@ class Node:
 
 
 def parse_args():
+    """Parse and validate CLI options, returning an argparse namespace.
+    
+    Returns
+    -------
+    argparse.Namespace
+        Parsed and validated CLI arguments.
+    
+    Notes
+    -----
+    Invalid CLI arguments exit with status 2. Human-readable size implies size collection.
+    """
     parser = argparse.ArgumentParser(
         prog='tree', description='Visualizador hierárquico de arquivos e diretórios.',
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -92,10 +113,41 @@ Regras:
 
 
 def warn(errors, path, exc):
+    """Append a path and exception message to the mutable errors list.
+    
+    Parameters
+    ----------
+    errors : list of dict
+        Mutable error records, modified in place.
+    path : path-like
+        Path associated with the error.
+    exc : Exception
+        Exception whose message is recorded.
+    """
     errors.append({'path': str(path), 'message': str(exc)})
 
 
 def load_rules(directory, args, errors):
+    """Load a directory's Git ignore specification without following links.
+    
+    Parameters
+    ----------
+    directory : pathlib.Path
+        Directory containing an optional .gitignore file.
+    args : argparse.Namespace
+        CLI options including gitignore_spec.
+    errors : list of dict
+        Mutable records for recoverable failures.
+    
+    Returns
+    -------
+    tuple or None
+        Directory and GitIgnoreSpec pair, or None.
+    
+    Notes
+    -----
+    Symlinked .gitignore files are skipped. Missing files are not errors.
+    """
     if not args.gitignore:
         return None
     path = directory / '.gitignore'
@@ -113,6 +165,26 @@ def load_rules(directory, args, errors):
 
 
 def inherited_rules(root, args, errors):
+    """Collect inherited ignore specifications from the repository root.
+    
+    Parameters
+    ----------
+    root : pathlib.Path
+        Resolved directory used as traversal root.
+    args : argparse.Namespace
+        CLI options controlling ignore rules.
+    errors : list of dict
+        Mutable records for recoverable failures.
+    
+    Returns
+    -------
+    list of tuple
+        Ordered inherited ignore rule pairs.
+    
+    Notes
+    -----
+    The nearest ancestor with a .git path defines the repository root.
+    """
     if not args.gitignore:
         return []
     repo = None
@@ -136,6 +208,26 @@ def inherited_rules(root, args, errors):
 
 
 def ignored_by_git(path, is_dir, rules):
+    """Evaluate ordered ignore and negation rules for a filesystem path.
+    
+    Parameters
+    ----------
+    path : pathlib.Path
+        Path to evaluate against Git ignore rules.
+    is_dir : bool
+        Whether the path denotes a directory.
+    rules : list of tuple
+        Ordered pairs of base directory and GitIgnoreSpec.
+    
+    Returns
+    -------
+    bool
+        Whether the last applicable rule excludes the path.
+    
+    Notes
+    -----
+    Later rules override earlier ones, including negation patterns.
+    """
     ignored = False
     for base, spec in rules:
         relative = path.relative_to(base).as_posix() + ('/' if is_dir else '')
@@ -146,10 +238,46 @@ def ignored_by_git(path, is_dir, rules):
 
 
 def glob_matches(name, patterns):
+    """Return whether a name matches any case-sensitive glob pattern.
+    
+    Parameters
+    ----------
+    name : str
+        Filename to match.
+    patterns : iterable of str
+        Case-sensitive filename patterns.
+    
+    Returns
+    -------
+    bool
+        Whether at least one pattern matches.
+    
+    Examples
+    --------
+    >>> glob_matches('state.nc', ['*.nc', '*.txt'])
+    True
+    """
     return any(fnmatch.fnmatchcase(name, p) for p in patterns)
 
 
 def metadata(node, args, errors, entry=None):
+    """Collect requested file metadata without following symbolic links.
+    
+    Parameters
+    ----------
+    node : Node
+        Node whose metadata is updated in place.
+    args : argparse.Namespace
+        CLI options selecting metadata fields.
+    errors : list of dict
+        Mutable collection of errors.
+    entry : os.DirEntry or None, optional
+        Existing directory entry; defaults to None.
+    
+    Notes
+    -----
+    Only regular-file sizes are collected; timestamps use local time.
+    """
     if not (args.date or args.permissions or ((args.size or args.summary) and node.kind == 'file')):
         return
     try:
@@ -165,6 +293,24 @@ def metadata(node, args, errors, entry=None):
 
 
 def scan(args, errors):
+    """Build a filtered directory tree iteratively without traversing links.
+    
+    Parameters
+    ----------
+    args : argparse.Namespace
+        Traversal options with a resolved root path.
+    errors : list of dict
+        Mutable collection of recoverable errors.
+    
+    Returns
+    -------
+    Node
+        Root of the scanned directory tree.
+    
+    Notes
+    -----
+    Inclusion patterns preserve matching ancestors; ignored directories are pruned.
+    """
     root = Node(args.root, 'directory')
     metadata(root, args, errors)
     stack = [(root, 0, inherited_rules(args.root, args, errors))]
@@ -225,6 +371,18 @@ def scan(args, errors):
 
 
 def walk(root):
+    """Yield all nodes in depth-first pre-order using an explicit stack.
+    
+    Parameters
+    ----------
+    root : Node
+        Root node included in traversal.
+    
+    Yields
+    ------
+    Node
+        Next node in depth-first pre-order.
+    """
     stack = [root]
     while stack:
         node = stack.pop()
@@ -233,6 +391,24 @@ def walk(root):
 
 
 def summarize(root, errors):
+    """Count visible nodes and sum available regular-file byte sizes.
+    
+    Parameters
+    ----------
+    root : Node
+        Root of the filtered tree.
+    errors : list of dict
+        Recorded recoverable errors.
+    
+    Returns
+    -------
+    dict
+        Counts of node types, byte total and error statistics.
+    
+    Notes
+    -----
+    Root is excluded; only regular-file sizes count toward total_bytes.
+    """
     out = {'directories': 0, 'files': 0, 'symlinks': 0, 'special': 0, 'total_bytes': 0, 'unknown_file_sizes': 0, 'errors': len(errors)}
     keys = {'directory': 'directories', 'file': 'files', 'symlink': 'symlinks', 'special': 'special'}
     for node in walk(root):
@@ -248,6 +424,27 @@ def summarize(root, errors):
 
 
 def human_size(size):
+    """Format a byte count using decimal units from B through EB.
+    
+    Parameters
+    ----------
+    size : int or float
+        Size expressed in bytes.
+    
+    Returns
+    -------
+    str
+        Human-readable size using powers of one thousand.
+    
+    Notes
+    -----
+    Units use base 1000 rather than base 1024.
+    
+    Examples
+    --------
+    >>> human_size(1200)
+    '1.20 KB'
+    """
     value = float(size)
     for unit in ('B', 'KB', 'MB', 'GB', 'TB', 'PB', 'EB'):
         if value < 1000 or unit == 'EB':
@@ -256,15 +453,59 @@ def human_size(size):
 
 
 def display_size(size, args):
+    """Format available or unknown sizes according to CLI options.
+    
+    Parameters
+    ----------
+    size : int or None
+        Apparent size in bytes or None when unavailable.
+    args : argparse.Namespace
+        Display options, including human_readable.
+    
+    Returns
+    -------
+    str
+        Formatted size or question mark.
+    """
     return '?' if size is None else human_size(size) if args.human_readable else f'{size} B'
 
 
 def safe_text(value):
+    """Escape nonprintable characters in a terminal-safe representation.
+    
+    Parameters
+    ----------
+    value : object
+        Value to represent as printable text.
+    
+    Returns
+    -------
+    str
+        Printable escaped representation.
+    
+    Notes
+    -----
+    Surrogate and control characters are Unicode-escaped.
+    """
     # Preserve literal names but escape terminal-control characters and surrogates.
     return ''.join(c if c.isprintable() else c.encode('unicode_escape').decode('ascii') for c in str(value))
 
 
 def label(node, args):
+    """Format a node's name, metadata, icon and symlink target.
+    
+    Parameters
+    ----------
+    node : Node
+        Entry to format.
+    args : argparse.Namespace
+        Options selecting labels and metadata.
+    
+    Returns
+    -------
+    str
+        Formatted node label.
+    """
     fields = []
     if args.permissions:
         fields.append(node.permissions or '?')
@@ -281,6 +522,20 @@ def label(node, args):
 
 
 def tree_lines(root, args):
+    """Yield tree connector prefixes, labels and entry types.
+    
+    Parameters
+    ----------
+    root : Node
+        Tree root.
+    args : argparse.Namespace
+        Options controlling labels.
+    
+    Yields
+    ------
+    tuple of (str, str, str)
+        Tree prefix, label and node kind.
+    """
     yield '', label(root, args), root.kind
     stack = [(c, '', i == len(root.children) - 1) for i, c in reversed(list(enumerate(root.children)))]
     while stack:
@@ -291,6 +546,20 @@ def tree_lines(root, args):
 
 
 def summary_line(summary, args):
+    """Format the Portuguese summary of displayed filesystem entries.
+    
+    Parameters
+    ----------
+    summary : dict
+        Statistics returned by summarize.
+    args : argparse.Namespace
+        Options controlling size formatting.
+    
+    Returns
+    -------
+    str
+        Localized summary line.
+    """
     return (f"{summary['directories']} diretório(s), {summary['files']} arquivo(s), "
             f"{summary['symlinks']} link(s), {summary['special']} especial(is) | "
             f"Total: {display_size(summary['total_bytes'], args)} | "
@@ -298,6 +567,20 @@ def summary_line(summary, args):
 
 
 def node_dict(node, args):
+    """Represent one node as a JSON-compatible metadata dictionary.
+    
+    Parameters
+    ----------
+    node : Node
+        Entry to encode.
+    args : argparse.Namespace
+        Options controlling JSON metadata.
+    
+    Returns
+    -------
+    dict
+        JSON-compatible metadata for one node.
+    """
     item = {'name': node.path.name or str(node.path), 'type': node.kind}
     if args.full_path:
         item['path'] = str(node.path)
@@ -317,6 +600,23 @@ def node_dict(node, args):
 
 
 def render_json(root, args, summary, errors):
+    """Stream the nested tree and optional summary to standard output.
+    
+    Parameters
+    ----------
+    root : Node
+        Root of the tree.
+    args : argparse.Namespace
+        JSON metadata options.
+    summary : dict or None
+        Optional calculated summary.
+    errors : list of dict
+        Recoverable errors to serialize.
+    
+    Notes
+    -----
+    An explicit stack avoids recursive serialization.
+    """
     # Stream nested JSON iteratively to avoid Python's recursion-depth limit.
     def dump(value):
         return json.dumps(value, ensure_ascii=True, allow_nan=False)
@@ -344,6 +644,23 @@ def render_json(root, args, summary, errors):
 
 
 def render(root, args, summary, errors):
+    """Render the requested JSON, Markdown or text representation.
+    
+    Parameters
+    ----------
+    root : Node
+        Root of the tree.
+    args : argparse.Namespace
+        Output format and formatting options.
+    summary : dict or None
+        Optional calculated summary.
+    errors : list of dict
+        Recoverable errors to serialize.
+    
+    Notes
+    -----
+    Terminal color requires a TTY and optional rich installation.
+    """
     if args.json:
         render_json(root, args, summary, errors)
         return
@@ -380,6 +697,12 @@ def render(root, args, summary, errors):
 
 
 def main():
+    """Run CLI parsing, scanning, rendering and error reporting.
+    
+    Notes
+    -----
+    Recoverable errors cause exit status 1; CLI parsing can raise SystemExit.
+    """
     args = parse_args()
     errors = []
     root = scan(args, errors)
